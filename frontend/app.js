@@ -13,6 +13,7 @@ async function getJSON(url) {
 
 
 const rosterCache = new Map();
+let teamLogos = new Map();
 let rosterGeneration = 0;
 let predictionGeneration = 0;
 const positionNames = {gk:"門將",def:"後衛／防守中場",mid:"中場",attack:"前鋒／邊鋒"};
@@ -62,13 +63,12 @@ async function loadRosters() {
     return;
   }
   panel.hidden=false;
-  panel.innerHTML = '<h2>球隊球員名單 · Squad</h2><p>ESPN 提供的球隊陣容，並非已確認的本場先發或傷兵名單。</p><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px" class="squadColumns"></div>';
+  panel.innerHTML = '<h2>球隊陣容</h2><p>ESPN 球員名單，非本場確認先發或傷兵名單。點擊球隊可展開查看。</p><div class="squadColumns"></div>';
   const columns=panel.querySelector(".squadColumns");
   const selections=[["home",homeEl.selectedOptions[0]?.text],["away",awayEl.selectedOptions[0]?.text]];
   await Promise.all(selections.map(async ([side,name])=>{
     const col=document.createElement("details");
-    col.open=true;
-    col.style.cssText="padding:12px;border:1px solid #334155;border-radius:10px";
+    col.open=false;
     const heading=document.createElement("summary");
     heading.textContent=name+" · 載入中…";
     const body=document.createElement("div");
@@ -82,12 +82,12 @@ async function loadRosters() {
       meta.textContent="來源：ESPN · "+(data.season?"賽季："+data.season+" · ":"")+"取得："+new Date(data.retrieved_at).toLocaleString("zh-TW");
       body.append(meta);
       const list=document.createElement("div");
-      list.style.cssText="max-height:320px;overflow:auto;margin-top:10px";
+      list.className="squad-list";
       for(const player of data.players){
         const row=document.createElement("div");
-        row.style.cssText="display:flex;gap:10px;align-items:center;padding:7px 0;border-bottom:1px solid #334155";
+        row.className="squad-player";
         const number=document.createElement("span");
-        number.style.cssText="min-width:32px;color:#60a5fa";
+        number.className="squad-number";
         number.textContent=player.jersey||"—";
         const info=document.createElement("span");
         info.textContent=player.name+" · "+(positionNames[player.category]||player.position||"位置未提供")+(player.age!=null?" · "+player.age+" 歲":"");
@@ -122,6 +122,7 @@ async function loadTeams() {
   try {
     const data = await getJSON(`${API}/api/teams?league=${encodeURIComponent(leagueEl.value)}`);
     if(requestedLeague!==leagueEl.value)return;
+    teamLogos = new Map(data.teams.map(team=>[String(team.id),team.logo]));
     const options = data.teams.map(team => `<option value="${team.id}">${escapeHTML(team.name)}</option>`).join("");
     homeEl.innerHTML = options;
     awayEl.innerHTML = options;
@@ -177,7 +178,7 @@ async function analyze() {
   try {
     const url = `${API}/api/predict?league=${encodeURIComponent(leagueEl.value)}&home=${encodeURIComponent(homeEl.value)}&away=${encodeURIComponent(awayEl.value)}`;
     const data = await getJSON(url);
-    if(generation===predictionGeneration && matchKey(match)===matchKey(selectedMatch()))render(data,match);
+    if(generation===predictionGeneration && matchKey(match)===matchKey(selectedMatch())){render(data,match);setNotice("分析完成 · 資料狀態請見下方");document.querySelector("#dashboard").scrollIntoView({behavior:"smooth",block:"start"});}
   } catch (error) {
     if(generation===predictionGeneration)showPageError(`查詢失敗：${error.message}`);
   } finally {
@@ -185,11 +186,30 @@ async function analyze() {
   }
 }
 
+function setCrest(id, teamId, name){
+  const node=document.querySelector(id);
+  node.classList.remove("has-logo");
+  node.textContent=name.charAt(0).toUpperCase();
+  const url=teamLogos.get(String(teamId));
+  if(typeof url!=="string")return;
+  try{
+    const safe=new URL(url);
+    if(safe.protocol!=="https:"||!/(^|\.)espncdn\.com$|(^|\.)espn\.com$/i.test(safe.hostname))return;
+    const image=document.createElement("img");
+    image.alt=name+" 隊徽";
+    image.decoding="async";
+    image.addEventListener("error",()=>{if(node.contains(image)){node.classList.remove("has-logo");node.textContent=name.charAt(0).toUpperCase();}});
+    node.classList.add("has-logo");
+    node.replaceChildren(image);
+    image.src=safe.href;
+  }catch{}
+}
+
 function renderBase(data) {
   const old=document.querySelector('#v5Analytics'); if(old)old.remove();
-  const section=document.createElement('section');section.id='v5Analytics';section.style.cssText='padding:18px;margin:18px 0;border:1px solid #475569;border-radius:12px;overflow:auto';
+  const section=document.createElement('section');section.id='v5Analytics';section.className='card';
   const a=data.prediction.analysis_v5, xg=data.prediction.expected_goals;
-  section.innerHTML='<h2>V5.4 實力與歷史分析</h2>';
+  section.innerHTML='<h2>實力與歷史分析</h2>';
   if(a){
     const b=a.backtest;
     const pct=v=>v==null?'無資料':`${v}%`;
@@ -198,8 +218,8 @@ function renderBase(data) {
   }else section.innerHTML+='<p>歷史分析暫不可用：'+escapeHTML(data.data_status?.history || '後端尚未提供歷史資料狀態')+'</p>';
   if(Array.isArray(xg)&&xg.every(v=>Number.isFinite(Number(v))&&Number(v)>0)){
     const prob=(l,k)=>{let p=Math.exp(-l);for(let i=1;i<=k;i++)p*=l/i;return p;};
-    let table='<h3>比分機率熱力圖</h3><p>列：主隊進球；欄：客隊進球。僅顯示 0–5 球。</p><table style="width:100%;text-align:center"><tr><th>主/客</th>'+Array.from({length:6},(_,i)=>`<th>${i}</th>`).join('')+'</tr>';
-    for(let i=0;i<6;i++){table+=`<tr><th>${i}</th>`;for(let j=0;j<6;j++){const v=prob(Number(xg[0]),i)*prob(Number(xg[1]),j);table+=`<td style="padding:8px;background:rgba(37,99,235,${Math.min(.95,.12+v*6)})">${(v*100).toFixed(1)}%</td>`;}table+='</tr>';}section.innerHTML+=table+'</table>';
+    let table='<h3>比分機率熱力圖</h3><p>列：主隊進球；欄：客隊進球。僅顯示 0–5 球。</p><table class="heat-table"><tr><th>主/客</th>'+Array.from({length:6},(_,i)=>`<th>${i}</th>`).join('')+'</tr>';
+    for(let i=0;i<6;i++){table+=`<tr><th>${i}</th>`;for(let j=0;j<6;j++){const v=prob(Number(xg[0]),i)*prob(Number(xg[1]),j);table+=`<td style="background:rgba(23,98,71,${Math.min(.86,.06+v*6)});color:${v>.09?'#fff':'#17251f'}">${(v*100).toFixed(1)}%</td>`;}table+='</tr>';}section.innerHTML+=table+'</table>';
   }
   document.querySelector('#dashboard').append(section);
   document.querySelector("#dashboard").classList.remove("hidden");
@@ -207,8 +227,8 @@ function renderBase(data) {
   document.querySelector("#competition").textContent = `${data.league_name} · ${data.season}`;
   document.querySelector("#homeName").textContent = home.name;
   document.querySelector("#awayName").textContent = away.name;
-  document.querySelector("#homeCrest").textContent = home.name[0];
-  document.querySelector("#awayCrest").textContent = away.name[0];
+  setCrest("#homeCrest",homeEl.value,home.name);
+  setCrest("#awayCrest",awayEl.value,away.name);
   document.querySelector("#homeFormTitle").textContent = home.name;
   document.querySelector("#awayFormTitle").textContent = away.name;
   document.querySelector("#homeForm").innerHTML = formHTML(home.last10.form);
@@ -234,9 +254,8 @@ function renderBase(data) {
   if (prediction.top_scores) {
     const details = document.createElement("div");
     details.id = "v3Details";
-    details.style.cssText = "margin:16px 0;line-height:1.8";
     const profiles = prediction.profiles || [];
-    details.innerHTML = `<h3>最可能的五種比分</h3>` + prediction.top_scores.map(s => `<div style="display:flex;gap:12px;align-items:center;margin:6px 0"><b style="min-width:60px">${escapeHTML(s.score)}</b><div style="flex:1;background:#233047;height:8px;border-radius:5px"><div style="width:${Number(s.probability)}%;background:#4386ec;height:8px;border-radius:5px"></div></div><span>${Number(s.probability)}%</span></div>`).join("") + `<h3>預測依據</h3>` + profiles.map((p,i)=>`<div><b>${escapeHTML(i===0?home.name:away.name)}</b> · 排名 ${p.rank??"未取得"} · 模型攻擊率 ${p.attack} · 失球率 ${p.concede} · 賽季積分率估計 ${p.ppg} 分/場 · 主客場樣本 ${p.venue_matches} 場<br><small>${escapeHTML(p.source)}</small></div>`).join("");
+    details.innerHTML = '<div><h3>最可能的五種比分</h3>' + prediction.top_scores.map(s => `<div class="score-row"><b>${escapeHTML(s.score)}</b><div class="bar"><i style="width:${Math.max(0,Math.min(100,Number(s.probability)))}%"></i></div><span>${Number(s.probability)}%</span></div>`).join("") + '</div><div><h3>預測依據</h3>' + profiles.map((p,i)=>`<div class="profile-row"><b>${escapeHTML(i===0?home.name:away.name)}</b>排名 ${escapeHTML(p.rank??"未取得")} · 攻擊率 ${Number(p.attack)} · 失球率 ${Number(p.concede)}<br>估計積分 ${Number(p.ppg)} 分/場 · 主客場樣本 ${Number(p.venue_matches)} 場<br><small>${escapeHTML(p.source)}</small></div>`).join("") + '</div>';
     explanation.after(details);
   }
   document.querySelector("#factors").innerHTML = prediction.factors.map(item => `<div class="factor"><div class="factor-line"><span>${escapeHTML(item.name)}</span><b>${item.value}</b></div><div class="bar"><i style="width:${item.value}%"></i></div></div>`).join("");
@@ -250,10 +269,10 @@ function render(data, match) {
   document.querySelector('#injuryEditorV4')?.remove();
   const panel=document.createElement('section');
   panel.id='injuryEditorV4';
-  panel.style.cssText='padding:18px;margin:16px 0;border:1px solid #52627c;border-radius:12px;line-height:1.6';
+  panel.className='card';
   const xg=data.prediction.expected_goals;
-  panel.innerHTML=`<h2>V5 傷兵情境分析</h2><p>請依 <a href="https://www.fotmob.com/" target="_blank" rel="noopener noreferrer">FotMob</a> 所選比賽的缺席名單，從球員清單選擇或手動輸入。非自動同步。未輸入不代表無傷兵。</p><p>基準預測已包含近期表現，額外調整可能重複計入既有傷病影響。</p><div class="v4rows"></div><button type="button" class="v4add">＋ 新增缺席球員</button> <button type="button" class="v4apply">重新計算勝率</button> <button type="button" class="v4reset">清除傷兵</button><div class="v4summary" aria-live="polite"></div>`;
-  document.querySelector('#dashboard').prepend(panel);
+  panel.innerHTML=`<h2>陣容情境模擬</h2><p>請依 <a href="https://www.fotmob.com/" target="_blank" rel="noopener noreferrer">FotMob</a> 所選比賽的缺席名單，從球員清單選擇或手動輸入。非自動同步。未輸入不代表無傷兵。</p><p>基準預測已包含近期表現，額外調整可能重複計入既有傷病影響。</p><div class="v4rows"></div><div class="injury-actions"><button type="button" class="v4add">新增缺席球員</button><button type="button" class="v4apply">重新計算勝率</button><button type="button" class="v4reset">清除傷兵</button></div><div class="v4summary" aria-live="polite"></div>`;
+  document.querySelector('.prediction').after(panel);
   const rows=panel.querySelector('.v4rows'), summary=panel.querySelector('.v4summary');
   if(!Array.isArray(xg)||xg.length!==2||!xg.every(v=>Number.isFinite(v)&&v>0)){
     summary.textContent='後端未回傳 V3 預期進球，請先部署 V3 main.py。不可用假資料計算。';
@@ -261,7 +280,7 @@ function render(data, match) {
   }
   function add(){
     const row=document.createElement('div');
-    row.style.cssText='display:flex;flex-wrap:wrap;gap:8px;margin:12px 0;align-items:center';
+
     row.innerHTML=`<select aria-label="球隊" class="side"><option value="home">${escapeHTML(data.home.name)}</option><option value="away">${escapeHTML(data.away.name)}</option></select><select class="rosterChoice" aria-label="選擇球員"><option value="">手動輸入球員</option></select><input class="player" aria-label="球員姓名" placeholder="球員姓名" maxlength="80"><select class="role" aria-label="主力程度"><option value="">選擇主力程度</option><option value="0.18">核心主力</option><option value="0.10">固定先發</option><option value="0.05">輪換球員</option><option value="0.02">替補球員</option></select><select class="position" aria-label="位置"><option value="">選擇位置</option><option value="attack">前鋒／邊鋒</option><option value="mid">中場</option><option value="def">後衛／防守中場</option><option value="gk">門將</option></select><select class="status" aria-label="缺席狀態"><option value="1">傷病缺席</option><option value="1.0">停賽</option><option value="0.5">出戰存疑</option></select><button type="button">移除</button>`;
     row.querySelector('button').onclick=()=>{row.remove();summary.textContent='名單已變更，請重新計算。';};
     row.addEventListener('input',()=>summary.textContent='名單已變更，請重新計算。');
@@ -337,4 +356,4 @@ function render(data, match) {
 }
 loadLeagues();
 
-const version=document.createElement("div");version.textContent="AI Football Prediction V5.4";version.style.cssText="text-align:center;padding:12px;color:#60a5fa;font-weight:bold";document.body.prepend(version);
+document.querySelector("#uiVersion").textContent="· UI 5.5";
