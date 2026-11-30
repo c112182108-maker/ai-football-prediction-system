@@ -7,7 +7,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="AI Football Prediction API", version="5.3.0")
+app = FastAPI(title="AI Football Prediction API", version="5.4.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("CORS_ORIGINS", "*").split(","),
@@ -45,7 +45,7 @@ def root():
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "source": "ESPN", "season": CURRENT_SEASON, "version": "5.3.0"}
+    return {"status": "ok", "source": "ESPN", "season": CURRENT_SEASON, "version": "5.4.0"}
 
 @app.get("/api/leagues")
 def leagues():
@@ -68,6 +68,98 @@ async def teams(league: str = Query(...)):
     if not result:
         raise HTTPException(502, "ESPN 未提供球隊名單")
     return {"league": comp["name"], "season": CURRENT_SEASON, "count": len(result), "teams": result, "source": "ESPN"}
+
+
+# Roster retrieval is independent from the prediction and history requests.
+_roster_cache = {}
+
+def parse_roster(data):
+    players = {}
+    def visit(node, group=None):
+        if isinstance(node, list):
+            for item in node:
+                visit(item, group)
+            return
+        if not isinstance(node, dict):
+            return
+        if isinstance(node.get("items"), list):
+            visit(node["items"], node.get("position") or node.get("name") or group)
+            return
+        athlete = node.get("athlete", node)
+        if not isinstance(athlete, dict):
+            return
+        pid = athlete.get("id")
+        name = athlete.get("displayName") or athlete.get("fullName") or athlete.get("name")
+        if not pid or not isinstance(name, str) or not name.strip():
+            return
+        position = athlete.get("position") or node.get("position") or group or {}
+        if isinstance(position, dict):
+            abbreviation = str(position.get("abbreviation") or "")
+            label = str(position.get("displayName") or position.get("name") or abbreviation)
+        else:
+            label = str(position)
+            abbreviation = ""
+        p = (abbreviation + " " + label).casefold()
+        if "coach" in p or "manager" in p:
+            return
+        short = abbreviation.upper()
+        category = None
+        if short in ("G","GK") or "goalkeeper" in p or "goal keeper" in p:
+            category = "gk"
+        elif short in ("D","DF","CB","LB","RB","LWB","RWB","DM","CDM") or "defender" in p or "back" in p or "defensive midfield" in p:
+            category = "def"
+        elif short in ("M","MF","CM","AM","CAM","LM","RM") or "midfield" in p:
+            category = "mid"
+        elif short in ("F","FW","ST","CF","LW","RW") or "forward" in p or "striker" in p or "winger" in p:
+            category = "attack"
+        jersey = athlete.get("jersey", node.get("jersey"))
+        age = athlete.get("age")
+        players[str(pid)] = {
+            "id": str(pid), "name": name.strip(),
+            "position": label or abbreviation or None,
+            "position_code": abbreviation or None,
+            "category": category,
+            "jersey": str(jersey) if jersey is not None else None,
+            "age": age if isinstance(age, (int, float)) else None,
+        }
+    visit(data.get("athletes") or data.get("roster") or data.get("players") or [])
+    order = {"gk":0, "def":1, "mid":2, "attack":3}
+    return sorted(players.values(), key=lambda p: (
+        order.get(p["category"],4),
+        int(p["jersey"]) if p["jersey"] and p["jersey"].isdigit() else 999,
+        p["name"].casefold()))
+
+@app.get("/api/roster")
+async def roster(league: str = Query(...), team: int = Query(..., gt=0)):
+    import time
+    if league not in LEAGUES:
+        raise HTTPException(400, "不支援的聯賽")
+    key = (league, team)
+    cached = _roster_cache.get(key)
+    if cached and time.monotonic()-cached[0] < 900:
+        return cached[1]
+    code = LEAGUES[league]["id"]
+    data = await espn(f"{code}/teams/{team}/roster")
+    if not isinstance(data, dict):
+        raise HTTPException(502, "ESPN 球員名單格式異常")
+    upstream_team = data.get("team") or {}
+    if isinstance(upstream_team, dict) and upstream_team.get("id") and str(upstream_team["id"]) != str(team):
+        raise HTTPException(502, "ESPN 回傳球隊不符")
+    players = parse_roster(data)
+    if not players:
+        raise HTTPException(502, "ESPN 未提供可用球員名單")
+    season = data.get("season")
+    if isinstance(season, dict):
+        season = season.get("displayName") or season.get("year")
+    payload = {"team_id":team, "league":league, "source":"ESPN",
+               "season":season if isinstance(season,(str,int)) else None,
+               "retrieved_at":datetime.now(timezone.utc).isoformat(),
+               "count":len(players), "players":players}
+    if len(_roster_cache) >= 256:
+        _roster_cache.clear()
+    _roster_cache[key] = (time.monotonic(),payload)
+    return payload
+
 
 def poisson(k: int, lam: float) -> float:
     return math.exp(-lam) * lam**k / math.factorial(k)
@@ -467,7 +559,7 @@ async def predict(league: str, home: int, away: int):
             "fixtures": "ESPN 最新可用完賽資料（所選賽事）",
             "standings": "ESPN 積分表；缺資料時以可用完賽紀錄替代，詳見分析",
             "injuries": "尚未驗證傷兵來源；不代表無傷兵，不納入預測",
-            "model": "V5.3 Poisson + 賽事內 Elo（未校準）",
+            "model": "V5.4 Poisson + 賽事內 Elo（未校準）",
             "history": history_status,
             "retrieved_at": datetime.now(timezone.utc).isoformat(),
         },
