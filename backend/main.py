@@ -7,7 +7,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="AI Football Prediction API", version="2.0.0")
+app = FastAPI(title="AI Football Prediction API", version="3.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("CORS_ORIGINS", "*").split(","),
@@ -96,15 +96,60 @@ async def last_ten(team_id, league_id):
             opp = a if hid == team_id else h
             matches[event["id"]] = {"date": event.get("date", ""), "competition": league_id, "opponent": opp["team"].get("displayName"), "venue": "主場" if hid == team_id else "客場", "score": f"{hg}-{ag}", "result": "W" if own>other else "D" if own==other else "L", "gf": own, "ga": other}
         if len(matches) >= 10: break
-    rows = sorted(matches.values(), key=lambda x:x["date"], reverse=True)[:10]
+    all_rows = sorted(matches.values(), key=lambda x:x["date"], reverse=True)
+    rows = all_rows[:10]
     if not rows: raise HTTPException(404, "ESPN 未提供近期完賽紀錄")
     form = [x["result"] for x in rows]
-    return {"form":form,"wins":form.count("W"),"draws":form.count("D"),"losses":form.count("L"),"goals_for":sum(x["gf"] for x in rows),"goals_against":sum(x["ga"] for x in rows),"matches":rows,"matches_found":len(rows)}
+    return {"form":form,"wins":form.count("W"),"draws":form.count("D"),"losses":form.count("L"),"goals_for":sum(x["gf"] for x in rows),"goals_against":sum(x["ga"] for x in rows),"matches":rows,"matches_found":len(rows), "history":all_rows}
 
 async def _gather_team_data(home, away, league):
     import asyncio
     h,a = await asyncio.gather(last_ten(home,league),last_ten(away,league))
     return h,a,[],[]
+
+
+async def standings(league_id):
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+            r = await client.get(f"https://site.api.espn.com/apis/v2/sports/soccer/{league_id}/standings", params={"season":CURRENT_SEASON})
+            r.raise_for_status()
+            data = r.json()
+        result = {}
+        def walk(node):
+            if not isinstance(node, dict): return
+            for entry in node.get("standings", {}).get("entries", []):
+                try:
+                    stats = {x["name"]: float(x["value"]) for x in entry.get("stats", []) if isinstance(x.get("value"), (float,int))}
+                    n = stats.get("gamesPlayed", 0)
+                    if n > 0 and all(k in stats for k in ("points", "pointsFor", "pointsAgainst")):
+                        result[int(entry["team"]["id"])] = {"n":n,"gf":stats["pointsFor"]/n,"ga":stats["pointsAgainst"]/n,"ppg":stats["points"]/n,"rank":stats.get("rank")}
+                except (KeyError, ValueError, TypeError): continue
+            for child in node.get("children", []): walk(child)
+        walk(data)
+        return result
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError): return {}
+
+def profile(form, table, venue):
+    def rates(rows):
+        n=len(rows)
+        # Shrink small samples toward a neutral baseline.
+        return ((sum(x['gf'] for x in rows)+3*1.35)/(n+3), (sum(x['ga'] for x in rows)+3*1.35)/(n+3), (sum(3 if x['result']=='W' else 1 if x['result']=='D' else 0 for x in rows)+3*1.35)/(n+3))
+    history=form['history']; recent=form['matches']
+    rg,rd,rp=rates(recent)
+    sg,sd,sp=rates(history)
+    if table:
+        n=table['n']; w=n/(n+5)
+        sg=w*table['gf']+(1-w)*1.35
+        sd=w*table['ga']+(1-w)*1.35
+        sp=w*table['ppg']+(1-w)*1.35
+    vg,vd,vp=rates([x for x in history if x['venue']==venue])
+    return {"attack":round(.60*sg+.25*rg+.15*vg,3), "concede":round(.60*sd+.25*rd+.15*vd,3), "ppg":round(sp,3), "recent_ppg":round(rp,3), "rank":table.get('rank') if table else None, "source":"ESPN 積分表" if table else f"可用完賽紀錄（{len(history)} 場）", "venue_matches":sum(x['venue']==venue for x in history)}
+
+def expected_goals(h,a):
+    # Higher opponent concession increases expected goals. No team-name overrides.
+    strength=max(-1.5,min(1.5,(h['ppg']-a['ppg'])/1.5))
+    def clamp(x): return max(.15,min(5.0,x))
+    return (clamp(h['attack']*a['concede']/1.35*1.10*math.exp(.22*strength)), clamp(a['attack']*h['concede']/1.35/1.10*math.exp(-.22*strength)))
 
 @app.get("/api/predict")
 async def predict(league: str, home: int, away: int):
@@ -123,36 +168,26 @@ async def predict(league: str, home: int, away: int):
     home_name, away_name = team_by_id[home], team_by_id[away]
     home_form, away_form, home_injuries, away_injuries = await _gather_team_data(home, away, comp["id"])
 
-    home_form_score = (home_form["wins"] * 3 + home_form["draws"]) / max(1, home_form["matches_found"] * 3)
-    away_form_score = (away_form["wins"] * 3 + away_form["draws"]) / max(1, away_form["matches_found"] * 3)
-    home_attack = home_form["goals_for"] / max(1, home_form["matches_found"])
-    away_attack = away_form["goals_for"] / max(1, away_form["matches_found"])
-    home_defence = home_form["goals_against"] / max(1, home_form["matches_found"])
-    away_defence = away_form["goals_against"] / max(1, away_form["matches_found"])
-    home_injury_penalty = min(0.30, len(home_injuries) * 0.035)
-    away_injury_penalty = min(0.30, len(away_injuries) * 0.035)
-
-    home_xg = max(0.20, min(3.5, 1.25 + 0.55 * (home_attack - away_defence) + 0.30 * (home_form_score - away_form_score) + 0.20 - home_injury_penalty))
-    away_xg = max(0.20, min(3.5, 1.05 + 0.55 * (away_attack - home_defence) + 0.30 * (away_form_score - home_form_score) - away_injury_penalty))
-
+    table = await standings(comp["id"])
+    hs = profile(home_form, table.get(home), "主場")
+    aws = profile(away_form, table.get(away), "客場")
+    home_xg, away_xg = expected_goals(hs, aws)
     home_win = draw = away_win = 0.0
-    best_probability, best_score = -1.0, (0, 0)
-    for hg in range(8):
-        for ag in range(8):
+    scores = []
+    for hg in range(16):
+        for ag in range(16):
             probability = poisson(hg, home_xg) * poisson(ag, away_xg)
-            if probability > best_probability:
-                best_probability, best_score = probability, (hg, ag)
-            if hg > ag:
-                home_win += probability
-            elif hg == ag:
-                draw += probability
-            else:
-                away_win += probability
+            scores.append((probability, hg, ag))
+            if hg > ag: home_win += probability
+            elif hg == ag: draw += probability
+            else: away_win += probability
     total = home_win + draw + away_win
-    percentages = [round(home_win / total * 100), round(draw / total * 100), round(away_win / total * 100)]
-    # Ensure displayed integer probabilities add up to exactly 100.
+    scores.sort(reverse=True)
+    best_probability, *best_score = scores[0]
+    percentages = [round(home_win / total * 100), round(draw / total * 100), 0]
     percentages[2] = 100 - percentages[0] - percentages[1]
-
+    top = [{"score": f"{h} : {a}", "probability": round(prob/total*100, 1)} for prob,h,a in scores[:5]]
+    for f in (home_form, away_form): f.pop("history", None)
     return {
         "league_name": comp["name"],
         "season": CURRENT_SEASON,
@@ -162,23 +197,25 @@ async def predict(league: str, home: int, away: int):
             "home_win": percentages[0], "draw": percentages[1], "away_win": percentages[2],
             "score_home": best_score[0], "score_away": best_score[1],
             "confidence": None,
+            "expected_goals": [round(home_xg,2), round(away_xg,2)],
+            "top_scores": top,
+            "profiles": [hs, aws],
             "explanation": (
-                f"模型使用兩隊最近 {home_form['matches_found']} / {away_form['matches_found']} 場完賽紀錄、"
-                f"平均進失球、主場優勢估算；傷兵未驗證，不納入模型。預期進球約為 {home_xg:.2f} : {away_xg:.2f}。"
-                "此為課堂研究模型，並非投注建議。"
+                f"預期進球：{home_xg:.2f} : {away_xg:.2f}。以賽季攻防、近期表現及主客場數據估算；"
+                "對手失球越多，本隊預期進球越高。比分為機率最高的單一結果，不等於勝率最高的結果。"
+                "傷兵未納入；模型係數尚未以歷史資料校準。"
             ),
             "factors": [
-                {"name": "近期積分率差異", "value": round(min(100, abs(home_form_score - away_form_score) * 100))},
-                {"name": "進攻/防守差異", "value": round(min(100, abs(home_attack - away_defence) * 20))},
-                {"name": "主場優勢", "value": 20},
-
+                {"name": "賽季積分率差異（百分點）", "value": round(abs(hs['ppg']-aws['ppg'])/3*100)},
+                {"name": "近期積分率差異（百分點）", "value": round(abs(hs['recent_ppg']-aws['recent_ppg'])/3*100)},
             ],
         },
         "data_status": {
             "teams": "ESPN 球隊名單（未獨立核對完整性）",
             "fixtures": "ESPN 最新可用完賽資料（所選賽事）",
+            "standings": "ESPN 積分表；缺資料時以可用完賽紀錄替代，詳見分析",
             "injuries": "尚未驗證傷兵來源；不代表無傷兵，不納入預測",
-            "model": "Hybrid Poisson（研究原型，尚未以歷史賽季訓練/驗證）",
+            "model": "V3 Poisson（賽季與主客場統計；未校準）",
             "retrieved_at": datetime.now(timezone.utc).isoformat(),
         },
     }
