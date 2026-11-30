@@ -7,7 +7,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="AI Football Prediction API", version="5.0.0")
+app = FastAPI(title="AI Football Prediction API", version="5.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("CORS_ORIGINS", "*").split(","),
@@ -35,7 +35,8 @@ async def espn(path, **params):
             r = await client.get(f"{BASE_URL}/{path}", params=params)
             r.raise_for_status()
             return r.json()
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError) as exc:
+        print(f"ESPN {path}: {type(exc).__name__}: {exc}", flush=True)
         raise HTTPException(502, "ESPN 資料暫時無法取得。")
 
 @app.get("/")
@@ -44,7 +45,7 @@ def root():
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "source": "ESPN", "season": CURRENT_SEASON}
+    return {"status": "ok", "source": "ESPN", "season": CURRENT_SEASON, "version": "5.1.0"}
 
 @app.get("/api/leagues")
 def leagues():
@@ -168,11 +169,25 @@ async def league_history(code):
         end = min(start+timedelta(days=29), now)
         windows.append(f"{start:%Y%m%d}-{end:%Y%m%d}")
         start += timedelta(days=30)
-    sem = asyncio.Semaphore(4)
+    sem = asyncio.Semaphore(3)
     async def fetch(window):
         async with sem:
-            return await espn(f"{code}/scoreboard", dates=window, limit=1000)
-    for data in await asyncio.gather(*(fetch(w) for w in windows)):
+            for attempt in range(2):
+                try:
+                    data = await espn(f"{code}/scoreboard", dates=window, limit=1000)
+                    if not isinstance(data.get("events"), list):
+                        raise HTTPException(502, "ESPN response missing events")
+                    return window, data
+                except (HTTPException, ValueError, TypeError, AttributeError) as exc:
+                    print(f"ESPN history {code} {window} attempt {attempt+1}: {getattr(exc, 'detail', str(exc))}", flush=True)
+                    if attempt == 0:
+                        await asyncio.sleep(0.5)
+            return window, None
+    failed = []
+    for window, data in await asyncio.gather(*(fetch(w) for w in windows)):
+        if data is None:
+            failed.append(window)
+            continue
         for e in data.get('events', []):
             try:
                 c=e['competitions'][0]
@@ -187,9 +202,12 @@ async def league_history(code):
                 rows[e['id']] = (e['date'],int(h['team']['id']),int(a['team']['id']),sc(h),sc(a))
             except (KeyError,ValueError,TypeError,IndexError,StopIteration): continue
     result=sorted(rows.values())
-    if not result: raise HTTPException(502,'ESPN 未提供可用歷史比賽')
-    _cache[code]=(time.monotonic(),result)
-    return result
+    coverage = {"total": len(windows), "success": len(windows)-len(failed), "failed": failed}
+    print(f"ESPN history {code}: {coverage}, matches={len(result)}", flush=True)
+    payload = (result, coverage)
+    if result and not failed:
+        _cache[code] = (time.monotonic(), payload)
+    return payload
 
 def elo_analysis(rows, home, away):
     ratings={}; recent={}; h2h=[]; counts={}; correct=exact=top5=tested=0; loss=0.
@@ -238,10 +256,24 @@ async def predict(league: str, home: int, away: int):
     aws = profile(away_form, table.get(away), "客場")
     home_xg, away_xg = expected_goals(hs, aws)
     analysis = None
+    history_status = "尚未取得歷史資料"
     try:
-        analysis = elo_analysis(await league_history(comp['id']), home, away)
-    except HTTPException:
-        pass
+        history_rows, coverage = await league_history(comp['id'])
+        history_status = f"歷史區間成功 {coverage['success']}/{coverage['total']}；失敗 {len(coverage['failed'])}；完賽 {len(history_rows)} 場"
+        # Incomplete chronology can bias Elo and backtesting. Do not publish it.
+        if history_rows and not coverage['failed']:
+            candidate = elo_analysis(history_rows, home, away)
+            if min(candidate['samples']) >= 5:
+                analysis = candidate
+            else:
+                history_status += "；雙方樣本不足，暫不提供 Elo"
+        elif coverage['failed']:
+            history_status += "；歷史缺漏，暫不提供 Elo 或回測"
+        else:
+            history_status += "；無可用完賽"
+    except HTTPException as exc:
+        history_status = f"歷史查詢失敗：{exc.detail}"
+        print(history_status, flush=True)
     if analysis and min(analysis['samples']) >= 5:
         diff = (analysis['elo'][0]-analysis['elo'][1])/400
         opp = analysis['opponent_elo']
@@ -293,7 +325,8 @@ async def predict(league: str, home: int, away: int):
             "fixtures": "ESPN 最新可用完賽資料（所選賽事）",
             "standings": "ESPN 積分表；缺資料時以可用完賽紀錄替代，詳見分析",
             "injuries": "尚未驗證傷兵來源；不代表無傷兵，不納入預測",
-            "model": "V5 Poisson + 賽事內 Elo（未校準）",
+            "model": "V5.1 Poisson + 賽事內 Elo（未校準）",
+            "history": history_status,
             "retrieved_at": datetime.now(timezone.utc).isoformat(),
         },
     }
