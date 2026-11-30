@@ -7,7 +7,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="AI Football Prediction API", version="3.0.0")
+app = FastAPI(title="AI Football Prediction API", version="5.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("CORS_ORIGINS", "*").split(","),
@@ -151,6 +151,71 @@ def expected_goals(h,a):
     def clamp(x): return max(.15,min(5.0,x))
     return (clamp(h['attack']*a['concede']/1.35*1.10*math.exp(.22*strength)), clamp(a['attack']*h['concede']/1.35/1.10*math.exp(-.22*strength)))
 
+# Competition-local Elo: chronological, no future information in backtest.
+import time
+from datetime import timedelta
+_cache = {}
+
+async def league_history(code):
+    now = datetime.now(timezone.utc)
+    if code in _cache and time.monotonic()-_cache[code][0] < 900:
+        return _cache[code][1]
+    start = datetime(CURRENT_SEASON-1, 7, 1, tzinfo=timezone.utc)
+    rows = {}
+    import asyncio
+    windows = []
+    while start < now:
+        end = min(start+timedelta(days=29), now)
+        windows.append(f"{start:%Y%m%d}-{end:%Y%m%d}")
+        start += timedelta(days=30)
+    sem = asyncio.Semaphore(4)
+    async def fetch(window):
+        async with sem:
+            return await espn(f"{code}/scoreboard", dates=window, limit=1000)
+    for data in await asyncio.gather(*(fetch(w) for w in windows)):
+        for e in data.get('events', []):
+            try:
+                c=e['competitions'][0]
+                if not c.get('status',e.get('status',{}))['type']['completed']: continue
+                # Exclude extra time and shootouts in knockout matches.
+                if c.get('status',e.get('status',{}))['type'].get('name') not in ('STATUS_FULL_TIME','STATUS_FINAL'): continue
+                h=next(x for x in c['competitors'] if x['homeAway']=='home')
+                a=next(x for x in c['competitors'] if x['homeAway']=='away')
+                def sc(x):
+                    v=x['score']; return int(float(v.get('value',v.get('displayValue')) if isinstance(v,dict) else v))
+                if datetime.fromisoformat(e['date'].replace('Z','+00:00')) >= now: continue
+                rows[e['id']] = (e['date'],int(h['team']['id']),int(a['team']['id']),sc(h),sc(a))
+            except (KeyError,ValueError,TypeError,IndexError,StopIteration): continue
+    result=sorted(rows.values())
+    if not result: raise HTTPException(502,'ESPN 未提供可用歷史比賽')
+    _cache[code]=(time.monotonic(),result)
+    return result
+
+def elo_analysis(rows, home, away):
+    ratings={}; recent={}; h2h=[]; counts={}; correct=exact=top5=tested=0; loss=0.
+    def rating(t): return ratings.get(t,1500.)
+    def lambdas(h,a):
+        d=max(-1.2,min(1.2,(rating(h)-rating(a))/400))
+        return 1.48*math.exp(.55*d),1.18*math.exp(-.55*d)
+    for date,h,a,hg,ag in rows:
+        rh,ra=rating(h),rating(a)
+        if counts.get(h,0)>=10 and counts.get(a,0)>=10:
+            x,y=lambdas(h,a)
+            cells=sorted([(poisson(i,x)*poisson(j,y),i,j) for i in range(12) for j in range(12)],reverse=True)
+            probs=[sum(p for p,i,j in cells if (0 if i>j else 1 if i==j else 2)==k) for k in range(3)]
+            actual=0 if hg>ag else 1 if hg==ag else 2
+            correct+=max(range(3),key=lambda k:probs[k])==actual
+            exact+=cells[0][1:]==(hg,ag);top5+=any((i,j)==(hg,ag) for _,i,j in cells[:5]);tested+=1
+            loss-=math.log(max(1e-12,probs[actual]))
+        recent.setdefault(h,[]).append(ra);recent.setdefault(a,[]).append(rh)
+        if {h,a}=={home,away}: h2h.append(dict(date=date,score=f'{hg} : {ag}',home_id=h))
+        expected=1/(1+10**((ra-rh-55)/400)); actual=1 if hg>ag else .5 if hg==ag else 0
+        delta=20*(actual-expected);ratings[h]=rh+delta;ratings[a]=ra-delta
+        counts[h]=counts.get(h,0)+1;counts[a]=counts.get(a,0)+1
+    def avg(t):
+        vals=recent.get(t,[])[-10:];return round(sum(vals)/len(vals)) if vals else None
+    return dict(elo=[round(rating(home)),round(rating(away))],samples=[counts.get(home,0),counts.get(away,0)],opponent_elo=[avg(home),avg(away)],h2h=list(reversed(h2h[-5:])),history_count=len(rows),backtest=dict(n=tested,outcome=round(100*correct/tested,1) if tested else None,exact=round(100*exact/tested,1) if tested else None,top5=round(100*top5/tested,1) if tested else None,log_loss=round(loss/tested,3) if tested else None))
+
 @app.get("/api/predict")
 async def predict(league: str, home: int, away: int):
     if league not in LEAGUES:
@@ -172,6 +237,18 @@ async def predict(league: str, home: int, away: int):
     hs = profile(home_form, table.get(home), "主場")
     aws = profile(away_form, table.get(away), "客場")
     home_xg, away_xg = expected_goals(hs, aws)
+    analysis = None
+    try:
+        analysis = elo_analysis(await league_history(comp['id']), home, away)
+    except HTTPException:
+        pass
+    if analysis and min(analysis['samples']) >= 5:
+        diff = (analysis['elo'][0]-analysis['elo'][1])/400
+        opp = analysis['opponent_elo']
+        difficulty = (opp[0]-opp[1])/400 if None not in opp else 0
+        adjust = max(-.40,min(.40,.28*diff+.12*difficulty))
+        home_xg=max(.15,min(5,home_xg*math.exp(adjust)))
+        away_xg=max(.15,min(5,away_xg*math.exp(-adjust)))
     home_win = draw = away_win = 0.0
     scores = []
     for hg in range(16):
@@ -200,10 +277,11 @@ async def predict(league: str, home: int, away: int):
             "expected_goals": [round(home_xg,2), round(away_xg,2)],
             "top_scores": top,
             "profiles": [hs, aws],
+            "analysis_v5": analysis,
             "explanation": (
                 f"預期進球：{home_xg:.2f} : {away_xg:.2f}。以賽季攻防、近期表現及主客場數據估算；"
                 "對手失球越多，本隊預期進球越高。比分為機率最高的單一結果，不等於勝率最高的結果。"
-                "傷兵未納入；模型係數尚未以歷史資料校準。"
+                "Elo 與對手強度在歷史樣本足夠時加入；傷兵可由前端手動修正；模型係數尚未校準。"
             ),
             "factors": [
                 {"name": "賽季積分率差異（百分點）", "value": round(abs(hs['ppg']-aws['ppg'])/3*100)},
@@ -215,7 +293,7 @@ async def predict(league: str, home: int, away: int):
             "fixtures": "ESPN 最新可用完賽資料（所選賽事）",
             "standings": "ESPN 積分表；缺資料時以可用完賽紀錄替代，詳見分析",
             "injuries": "尚未驗證傷兵來源；不代表無傷兵，不納入預測",
-            "model": "V3 Poisson（賽季與主客場統計；未校準）",
+            "model": "V5 Poisson + 賽事內 Elo（未校準）",
             "retrieved_at": datetime.now(timezone.utc).isoformat(),
         },
     }
