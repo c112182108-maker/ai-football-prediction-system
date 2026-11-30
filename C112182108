@@ -1,0 +1,190 @@
+# AI 足球比分預測系統
+
+## 一、基本資料
+
+- 班級：資管三乙
+- 學號：C112182108
+- 姓名：張宸嘉
+- 專題名稱：AI Football Prediction System
+
+## 二、專題介紹
+
+本系統結合足球賽事資料與 Poisson 機率模型，
+分析球隊近期比賽表現、進球與失球數據，
+計算主勝、和局、客勝機率及預測比分。
+
+支援英超、西甲、義甲、德甲、法甲及歐洲冠軍聯賽。
+
+## 三、網站展示
+
+[點擊進入 AI 足球比分預測系統](https://c112182108-maker.github.io/ai-football-prediction-system/frontend/)
+
+## 四、使用案例圖
+
+```mermaid
+flowchart LR
+    U[使用者]
+    subgraph SYS[AI 足球比分預測系統]
+        A([選擇聯賽])
+        B([選擇主隊])
+        C([選擇客隊])
+        D([查詢近期戰績])
+        E([查看勝率預測])
+        F([查看預測比分])
+    end
+    U --- A
+    U --- B
+    U --- C
+    U --- D
+    U --- E
+    U --- F
+```
+
+## 五、系統架構圖
+
+```mermaid
+flowchart TD
+    U[使用者] --> F[GitHub Pages 前端]
+    F -->|HTTP Request| B[Render FastAPI 後端]
+    B --> E[ESPN 足球資料來源]
+    E -->|JSON 資料| B
+    B --> D[近期戰績與進失球統計]
+    D --> P[Poisson 預測模型]
+    P --> R[勝率及比分預測]
+    R --> F
+
+    style U fill:#2563eb,color:#fff
+    style F fill:#0f766e,color:#fff
+    style B fill:#7c3aed,color:#fff
+    style E fill:#dc2626,color:#fff
+    style P fill:#d97706,color:#fff
+    style R fill:#15803d,color:#fff
+```
+
+## 六、UML 類別圖
+
+以下為系統概念類別設計。
+
+```mermaid
+classDiagram
+    class League {
+        +String id
+        +String name
+        +getTeams()
+    }
+
+    class Team {
+        +int id
+        +String name
+        +getRecentMatches()
+    }
+
+    class Match {
+        +Date date
+        +String opponent
+        +int goalsFor
+        +int goalsAgainst
+        +String result
+    }
+
+    class ESPNService {
+        +fetchTeams()
+        +fetchMatches()
+    }
+
+    class PredictionModel {
+        +calculateExpectedGoals()
+        +calculateProbability()
+        +predictScore()
+    }
+
+    class PredictionResult {
+        +float homeWin
+        +float draw
+        +float awayWin
+        +String predictedScore
+    }
+
+    League "1" --> "*" Team
+    Team "1" --> "*" Match
+    ESPNService --> League
+    ESPNService --> Match
+    PredictionModel --> Team
+    PredictionModel --> PredictionResult
+```
+
+## 七、UML 循序圖
+
+```mermaid
+sequenceDiagram
+    actor U as 使用者
+    participant F as 網頁前端
+    participant B as FastAPI
+    participant E as ESPN
+    participant P as 預測模型
+
+    U->>F: 選擇聯賽
+    F->>B: 請求球隊名單
+    B->>E: 查詢球隊資料
+    E-->>B: 回傳球隊資料
+    B-->>F: 顯示球隊名單
+    U->>F: 選擇主隊與客隊
+    U->>F: 點擊查詢並預測
+    F->>B: 請求預測
+    B->>E: 取得近期賽事
+    E-->>B: 回傳比賽結果
+    B->>P: 計算預測機率
+    P-->>B: 回傳預測結果
+    B-->>F: 回傳 JSON
+    F-->>U: 顯示勝率與比分
+```
+
+## 八、UML 活動圖
+
+```mermaid
+flowchart TD
+    A([開始]) --> B[選擇聯賽]
+    B --> C[載入球隊名單]
+    C --> D[選擇主隊與客隊]
+    D --> E[點擊查詢並預測]
+    E --> F[取得近期比賽資料]
+    F --> G{資料是否有效}
+    G -->|否| H[顯示錯誤訊息]
+    H --> D
+    G -->|是| I[計算近期表現]
+    I --> J[Poisson 機率運算]
+    J --> K[顯示勝和負機率]
+    K --> L[顯示預測比分]
+    L --> M([結束])
+
+    style A fill:#15803d,color:#fff
+    style G fill:#d97706,color:#fff
+    style H fill:#dc2626,color:#fff
+    style M fill:#15803d,color:#fff
+```
+
+## 九、開發技術
+
+| 技術 | 用途 |
+|---|---|
+| HTML | 網頁結構 |
+| CSS | 網頁介面設計 |
+| JavaScript | 前端互動 |
+| Python | 資料處理與機率計算 |
+| FastAPI | 後端 API |
+| ESPN | 足球賽事資料來源 |
+| Poisson Distribution | 比分預測模型 |
+| GitHub Pages | 前端網站部署 |
+| Render | 後端伺服器部署 |
+| Mermaid | 系統分析圖表 |
+
+## 十、系統限制與未來發展
+
+- ESPN 非正式公開 API 可能變動。
+- 傷兵資料尚未納入預測模型。
+- 未來可加入球員能力及主客場表現。
+- 未來可加入機器學習模型。
+- 未來可進行歷史預測準確率驗證。
+
+本系統為學術研究與課程展示用途，
+預測結果僅供參考。
