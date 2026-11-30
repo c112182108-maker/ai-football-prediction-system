@@ -86,11 +86,12 @@ function renderBase(data) {
   const old=document.querySelector('#v5Analytics'); if(old)old.remove();
   const section=document.createElement('section');section.id='v5Analytics';section.style.cssText='padding:18px;margin:18px 0;border:1px solid #475569;border-radius:12px;overflow:auto';
   const a=data.prediction.analysis_v5, xg=data.prediction.expected_goals;
-  section.innerHTML='<h2>V5.0 實力與歷史分析</h2>';
+  section.innerHTML='<h2>V5.2 實力與歷史分析</h2>';
   if(a){
     const b=a.backtest;
+    section.innerHTML+=`<p>${escapeHTML(data.data_status?.history || '')}</p><p>實際分析期間：${escapeHTML(a.history_start?.slice(0,10) || '未提供')} 至 ${escapeHTML(a.history_end?.slice(0,10) || '未提供')}</p>`;
     section.innerHTML+=`<p>賽事內 Elo：${escapeHTML(data.home.name)} ${a.elo[0]} / ${escapeHTML(data.away.name)} ${a.elo[1]}（樣本 ${a.samples.join(' / ')} 場）</p><p>近十場對手平均賽前 Elo：${a.opponent_elo.map(v=>v??'無資料').join(' / ')}</p><h3>近期交手（所選賽事）</h3>${a.h2h.map(m=>`<p>${escapeHTML(m.date.slice(0,10))} · ${escapeHTML(m.home_id==Number(homeEl.value)?data.home.name:data.away.name)} 主場 ${escapeHTML(m.score)}</p>`).join('')||'<p>可用歷史無交手</p>'}<h3>Elo-Poisson 基準模型歷史回測</h3><p>歷史 ${a.history_count} 場；測試 ${b.n} 場；勝和負 ${b.outcome??'無資料'}%；精確比分 ${b.exact??'無資料'}%；前五比分 ${b.top5??'無資料'}%；Log loss ${b.log_loss??'無資料'}</p><small>逐場使用賽前 Elo；雙方至少十場後才納入測試。此為 Elo 基準模型回測，不是完整傷兵或 V5 混合模型的準確率。Elo 僅在同一賽事內比較。</small>`;
-  }else section.innerHTML+='<p>歷史資料未取得或後端尚未部署 V5；不提供虛構 Elo 或回測數字。</p>';
+  }else section.innerHTML+='<p>歷史分析暫不可用：'+escapeHTML(data.data_status?.history || '後端尚未提供歷史資料狀態')+'</p>';
   if(Array.isArray(xg)&&xg.every(v=>Number.isFinite(Number(v))&&Number(v)>0)){
     const prob=(l,k)=>{let p=Math.exp(-l);for(let i=1;i<=k;i++)p*=l/i;return p;};
     let table='<h3>比分機率熱力圖</h3><p>列：主隊進球；欄：客隊進球。僅顯示 0–5 球。</p><table style="width:100%;text-align:center"><tr><th>主/客</th>'+Array.from({length:6},(_,i)=>`<th>${i}</th>`).join('')+'</tr>';
@@ -196,4 +197,4 @@ function render(data) {
 }
 loadLeagues();
 
-const version=document.createElement("div");version.textContent="AI Football Prediction V5.0";version.style.cssText="text-align:center;padding:12px;color:#60a5fa;font-weight:bold";document.body.prepend(version);
+const version=document.createElement("div");version.textContent="AI Football Prediction V5.2";version.style.cssText="text-align:center;padding:12px;color:#60a5fa;font-weight:bold";document.body.prepend(version);
