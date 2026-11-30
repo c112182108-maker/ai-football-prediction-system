@@ -3,65 +3,66 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>AI Football Prediction</title>
-  <link rel="stylesheet" href="style.css">
+  <meta name="theme-color" content="#176247">
+  <title>Matchday Lab｜足球賽前分析</title>
+  <link rel="stylesheet" href="style.css?v=5.5">
 </head>
 <body>
+<header class="site-header">
+  <div class="header-inner">
+    <a class="brand" href="./" aria-label="Matchday Lab 首頁">
+      <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="1"/><path d="M12 5v14M3 9h4v6H3M21 9h-4v6h4"/><circle cx="12" cy="12" r="3"/></svg></span>
+      Matchday Lab
+    </a>
+    <div class="header-meta"><span>足球數據研究</span><a href="#methodology">模型與資料</a></div>
+  </div>
+</header>
 <div class="container">
-  <header>
-    <div class="brand">⚽ AI FOOTBALL</div>
-    <div class="sub">MATCH PREDICTION SYSTEM</div>
-  </header>
-
   <main>
     <section class="hero">
       <div>
-        <div class="eyebrow">FOOTBALL ANALYTICS</div>
-        <h1>AI Match Prediction</h1>
-        <p>選擇聯賽、主隊與客隊，查看球員名單、近 10 場表現、歷史實力與手動傷兵情境。</p>
+        <div class="eyebrow">Match analysis / 賽前研究</div>
+        <h1>足球賽前分析</h1>
+        <p>比較球隊近期表現、陣容與歷史實力，探索不同比分及勝負結果的機率。</p>
       </div>
-      <div class="online">● SYSTEM ONLINE</div>
+      <div class="hero-note">歐洲五大聯賽 · 歐洲冠軍聯賽</div>
     </section>
-
-    <section class="card selectors">
-      <div class="field">
-        <label>① 聯賽</label>
-        <select id="league"></select>
-      </div>
-      <div class="field">
-        <label>② 主隊</label>
-        <select id="home"></select>
-      </div>
-      <div class="field">
-        <label>③ 客隊</label>
-        <select id="away"></select>
-      </div>
-      <button id="analyze">🔍 查詢並預測</button>
+    <section class="card selectors" aria-label="選擇對戰">
+      <div class="field"><label for="league">聯賽</label><select id="league"></select></div>
+      <div class="field"><label for="home">主隊</label><select id="home"></select></div>
+      <div class="field"><label for="away">客隊</label><select id="away"></select></div>
+      <button id="analyze">分析對戰 →</button>
+      <p id="pageNotice" class="muted" role="status" aria-live="polite">正在載入聯賽資料…</p>
     </section>
-
-    <div id="loading" class="card loading hidden">正在取得比賽資料、近 10 場戰績與歷史紀錄…</div>
-
-    <section id="dashboard" class="hidden">
+    <div id="loading" role="status" class="card loading hidden">正在整理戰績及歷史資料…</div>
+    <section id="dashboard" class="hidden" aria-label="分析結果">
       <div class="match card">
         <div class="competition" id="competition"></div>
         <div class="teams">
-          <div class="team"><div class="crest" id="homeCrest">H</div><h2 id="homeName">Home</h2></div>
-          <div class="vs">VS</div>
-          <div class="team"><div class="crest" id="awayCrest">A</div><h2 id="awayName">Away</h2></div>
+          <div class="team"><div class="crest" id="homeCrest">H</div><h2 id="homeName">Home</h2><small>主場</small></div>
+          <div class="score"><span>最可能比分</span><strong id="score">—</strong><small id="confidence">—</small></div>
+          <div class="team"><div class="crest" id="awayCrest">A</div><h2 id="awayName">Away</h2><small>客場</small></div>
         </div>
       </div>
-
+      <section class="card prediction">
+        <div class="title"><h3>比賽結果機率</h3><span>Match probabilities</span></div>
+        <div class="prob-grid">
+          <div><span>主勝</span><strong id="homeWin">—</strong><div class="bar"><i id="homeBar"></i></div></div>
+          <div><span>和局</span><strong id="draw">—</strong><div class="bar"><i id="drawBar"></i></div></div>
+          <div><span>客勝</span><strong id="awayWin">—</strong><div class="bar"><i id="awayBar"></i></div></div>
+        </div>
+        <p id="explanation" class="explanation"></p>
+      </section>
       <div class="grid two">
         <section class="card">
-          <div class="title"><h3>近 10 場戰績</h3><span>Recent Form</span></div>
+          <div class="title"><h3>近 10 場戰績</h3><span>Recent form</span></div>
           <div class="form-cols">
             <div><h4 id="homeFormTitle"></h4><div id="homeForm" class="form"></div><p id="homeRecord"></p></div>
             <div><h4 id="awayFormTitle"></h4><div id="awayForm" class="form"></div><p id="awayRecord"></p></div>
           </div>
         </section>
-
         <section class="card">
-          <div class="title"><h3>傷兵 / 停賽</h3><span>Injuries</span></div>
+          <div class="title"><h3>缺席球員</h3><span>手動情境</span></div>
           <div class="injury-cols">
             <div><h4 id="homeInjuryTitle"></h4><div id="homeInjuries"></div></div>
             <div><h4 id="awayInjuryTitle"></h4><div id="awayInjuries"></div></div>
@@ -69,37 +70,25 @@
           <small id="injuryUpdated" class="muted"></small>
         </section>
       </div>
-
-      <section class="card prediction">
-        <div class="title"><div><h3>AI 預測結果</h3><span>Prediction</span></div><div class="confidence">Confidence <b id="confidence">--</b></div></div>
-        <div class="prob-grid">
-          <div><span>主勝</span><strong id="homeWin">--%</strong><div class="bar"><i id="homeBar"></i></div></div>
-          <div><span>和局</span><strong id="draw">--%</strong><div class="bar"><i id="drawBar"></i></div></div>
-          <div><span>客勝</span><strong id="awayWin">--%</strong><div class="bar"><i id="awayBar"></i></div></div>
-        </div>
-        <div class="score">
-          <span>Predicted Score</span>
-          <strong id="score">-</strong>
-        </div>
-        <p id="explanation" class="explanation"></p>
-      </section>
-
       <div class="grid two">
         <section class="card">
-          <div class="title"><h3>模型因素</h3><span>Model Factors</span></div>
+          <div class="title"><h3>模型因素</h3><span>Model factors</span></div>
           <div id="factors"></div>
         </section>
         <section class="card">
-          <div class="title"><h3>資料來源狀態</h3><span>Data Status</span></div>
+          <div class="title"><h3>資料來源狀態</h3><span>Data sources</span></div>
           <div id="dataStatus" class="status-list"></div>
         </section>
       </div>
     </section>
-
-    <footer>Academic Demo · AI Football Prediction System · Prediction is for educational purposes only.</footer>
+    <section id="squadPanel" class="card" hidden aria-label="球員名單"></section>
+    <footer id="methodology">
+      <div><strong>Matchday Lab</strong> · 足球數據研究專題</div>
+      <div>Poisson / Elo · ESPN / Football-Data · 僅供研究與教育用途 <span id="uiVersion"></span></div>
+    </footer>
   </main>
 </div>
 <script src="config.js"></script>
-<script src="app.js?v=5.4"></script>
+<script src="app.js?v=5.5"></script>
 </body>
 </html>
