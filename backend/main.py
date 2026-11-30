@@ -7,7 +7,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="AI Football Prediction API", version="5.1.0")
+app = FastAPI(title="AI Football Prediction API", version="5.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("CORS_ORIGINS", "*").split(","),
@@ -45,7 +45,7 @@ def root():
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "source": "ESPN", "season": CURRENT_SEASON, "version": "5.1.0"}
+    return {"status": "ok", "source": "ESPN", "season": CURRENT_SEASON, "version": "5.2.0"}
 
 @app.get("/api/leagues")
 def leagues():
@@ -158,55 +158,72 @@ from datetime import timedelta
 _cache = {}
 
 async def league_history(code):
+    import asyncio
     now = datetime.now(timezone.utc)
     if code in _cache and time.monotonic()-_cache[code][0] < 900:
         return _cache[code][1]
     start = datetime(CURRENT_SEASON-1, 7, 1, tzinfo=timezone.utc)
-    rows = {}
-    import asyncio
     windows = []
     while start < now:
-        end = min(start+timedelta(days=29), now)
+        end = min(start+timedelta(days=6), now)
         windows.append(f"{start:%Y%m%d}-{end:%Y%m%d}")
-        start += timedelta(days=30)
-    sem = asyncio.Semaphore(3)
-    async def fetch(window):
-        async with sem:
-            for attempt in range(2):
+        start += timedelta(days=7)
+    sem = asyncio.Semaphore(6)
+    async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
+        async def request(window):
+            async with sem:
                 try:
-                    data = await espn(f"{code}/scoreboard", dates=window, limit=1000)
-                    if not isinstance(data.get("events"), list):
-                        raise HTTPException(502, "ESPN response missing events")
-                    return window, data
-                except (HTTPException, ValueError, TypeError, AttributeError) as exc:
-                    print(f"ESPN history {code} {window} attempt {attempt+1}: {getattr(exc, 'detail', str(exc))}", flush=True)
-                    if attempt == 0:
-                        await asyncio.sleep(0.5)
-            return window, None
+                    r = await client.get(f"{BASE_URL}/{code}/scoreboard",
+                                         params={"dates":window,"limit":100})
+                    r.raise_for_status()
+                    events = r.json().get("events")
+                    if not isinstance(events,list) or len(events)>=100:
+                        return None
+                    return events
+                except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+                    print(f"ESPN history {code} {window}: {exc}", flush=True)
+                    return None
+        groups = [windows[i:i+4] for i in range(0,len(windows),4)]
+        async def fetch_group(group):
+            span = group[0].split("-")[0]+"-"+group[-1].split("-")[1]
+            events = await request(span)
+            if events is not None:
+                return [(span,events)]
+            return list(zip(group,await asyncio.gather(*(request(w) for w in group))))
+        batches = await asyncio.gather(*(fetch_group(g) for g in groups))
+    rows = {}
     failed = []
-    for window, data in await asyncio.gather(*(fetch(w) for w in windows)):
-        if data is None:
-            failed.append(window)
-            continue
-        for e in data.get('events', []):
-            try:
-                c=e['competitions'][0]
-                if not c.get('status',e.get('status',{}))['type']['completed']: continue
-                # Exclude extra time and shootouts in knockout matches.
-                if c.get('status',e.get('status',{}))['type'].get('name') not in ('STATUS_FULL_TIME','STATUS_FINAL'): continue
-                h=next(x for x in c['competitors'] if x['homeAway']=='home')
-                a=next(x for x in c['competitors'] if x['homeAway']=='away')
-                def sc(x):
-                    v=x['score']; return int(float(v.get('value',v.get('displayValue')) if isinstance(v,dict) else v))
-                if datetime.fromisoformat(e['date'].replace('Z','+00:00')) >= now: continue
-                rows[e['id']] = (e['date'],int(h['team']['id']),int(a['team']['id']),sc(h),sc(a))
-            except (KeyError,ValueError,TypeError,IndexError,StopIteration): continue
+    skipped = 0
+    total = 0
+    # Only use the contiguous suffix after the last failed interval.
+    for batch in batches:
+        for window, events in batch:
+            total += 1
+            if events is None:
+                failed.append(window)
+                rows.clear()
+                continue
+            for e in events:
+                try:
+                    c=e["competitions"][0]
+                    status=(c.get("status") or e.get("status",{})).get("type",{})
+                    if not status.get("completed"): continue
+                    if status.get("name") not in ("STATUS_FULL_TIME","STATUS_FINAL") and status.get("id") not in ("3",3): continue
+                    h=next(x for x in c["competitors"] if x["homeAway"]=="home")
+                    a=next(x for x in c["competitors"] if x["homeAway"]=="away")
+                    def sc(x):
+                        v=x["score"]
+                        return int(float(v.get("value",v.get("displayValue")) if isinstance(v,dict) else v))
+                    if datetime.fromisoformat(e["date"].replace("Z","+00:00")) >= now: continue
+                    rows[e["id"]]=(e["date"],int(h["team"]["id"]),int(a["team"]["id"]),sc(h),sc(a))
+                except (KeyError,ValueError,TypeError,IndexError,StopIteration,AttributeError):
+                    skipped += 1
     result=sorted(rows.values())
-    coverage = {"total": len(windows), "success": len(windows)-len(failed), "failed": failed}
-    print(f"ESPN history {code}: {coverage}, matches={len(result)}", flush=True)
-    payload = (result, coverage)
-    if result and not failed:
-        _cache[code] = (time.monotonic(), payload)
+    coverage={"total":total,"success":total-len(failed),"failed":failed,"skipped":skipped}
+    print(f"ESPN history {code}: {coverage}, matches={len(result)}",flush=True)
+    payload=(result,coverage)
+    if result:
+        _cache[code]=(time.monotonic(),payload)
     return payload
 
 def elo_analysis(rows, home, away):
@@ -260,15 +277,19 @@ async def predict(league: str, home: int, away: int):
     try:
         history_rows, coverage = await league_history(comp['id'])
         history_status = f"歷史區間成功 {coverage['success']}/{coverage['total']}；失敗 {len(coverage['failed'])}；完賽 {len(history_rows)} 場"
-        # Incomplete chronology can bias Elo and backtesting. Do not publish it.
-        if history_rows and not coverage['failed']:
+        if coverage["failed"]:
+            history_status += "；僅使用最後一次失敗後的連續可用區間"
+        if coverage["skipped"]:
+            history_status += f"；無法解析 {coverage['skipped']} 場，暫停 Elo 與回測"
+        elif history_rows:
             candidate = elo_analysis(history_rows, home, away)
-            if min(candidate['samples']) >= 5:
+            if min(candidate["samples"]) >= 5:
                 analysis = candidate
+                analysis["coverage"] = coverage
+                analysis["history_start"] = history_rows[0][0]
+                analysis["history_end"] = history_rows[-1][0]
             else:
-                history_status += "；雙方樣本不足，暫不提供 Elo"
-        elif coverage['failed']:
-            history_status += "；歷史缺漏，暫不提供 Elo 或回測"
+                history_status += f"；雙方樣本 {candidate['samples']}，不足 5 場"
         else:
             history_status += "；無可用完賽"
     except HTTPException as exc:
@@ -325,7 +346,7 @@ async def predict(league: str, home: int, away: int):
             "fixtures": "ESPN 最新可用完賽資料（所選賽事）",
             "standings": "ESPN 積分表；缺資料時以可用完賽紀錄替代，詳見分析",
             "injuries": "尚未驗證傷兵來源；不代表無傷兵，不納入預測",
-            "model": "V5.1 Poisson + 賽事內 Elo（未校準）",
+            "model": "V5.2 Poisson + 賽事內 Elo（未校準）",
             "history": history_status,
             "retrieved_at": datetime.now(timezone.utc).isoformat(),
         },
