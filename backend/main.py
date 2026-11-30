@@ -190,7 +190,7 @@ def canonical_team(name):
         ("bayernmunich","bayernmunchen","bayern"),("borussiadortmund","dortmund"),
         ("bayerleverkusen","leverkusen"),("borussiamonchengladbach","mgladbach","monchengladbach"),
         ("eintrachtfrankfurt","frankfurt"),("rbleipzig","leipzig"),
-        ("vfb stuttgart","stuttgart","vfbstuttgart"),("vflwolfsburg","wolfsburg"),
+        ("vfbstuttgart","stuttgart"),("vflwolfsburg","wolfsburg"),
         ("werderbremen","bremen"),("scfreiburg","freiburg"),("tsghoffenheim","hoffenheim"),
         ("fsvmainz05","mainz","mainz05"),("fcaugsburg","augsburg"),("unionberlin","1fcunionberlin"),
         ("1fcheidenheim","heidenheim","fcheidenheim"),("fcstpauli","stpauli"),
@@ -202,7 +202,7 @@ def canonical_team(name):
         ("stadebrestois29","brest","stadebrestois"),("rcstrasbourgalsace","strasbourg","rcstrasbourg"),
         ("fcnantes","nantes"),("toulousefc","toulouse"),("angerssco","angers"),
         ("ajauxerre","auxerre"),("lehavreac","lehavre"),("fclorient","lorient"),
-        ("fcmetz","metz"),("parisfc","parisfc"),("stadedereims","reims"),
+        ("fcmetz","metz"),("parisfc", "parisfootballclub"),("stadedereims","reims"),
         ("assaintetienne","stetienne","saintetienne"),("montpellierhsc","montpellier"),
     ]
     for group in groups:
@@ -210,18 +210,18 @@ def canonical_team(name):
             return group[0]
     return key
 
-async def league_history(code, team_by_id):
+async def league_history(code, team_by_id, schedules_only=False):
     import asyncio
     import csv
     import io
     now = datetime.now(timezone.utc)
-    cache_key = (code, tuple(sorted(team_by_id.items())))
+    cache_key = (code, schedules_only, tuple(sorted(team_by_id.items())))
     if cache_key in _cache and time.monotonic()-_cache[cache_key][0] < 900:
         return _cache[cache_key][1]
     rows = {}
     failed = []
     skipped = 0
-    if code in CSV_CODES:
+    if code in CSV_CODES and not schedules_only:
         source = "Football-Data.co.uk CSV"
         # Canonical names link ESPN IDs to historical CSV teams.
         name_ids = {}
@@ -383,13 +383,24 @@ async def predict(league: str, home: int, away: int):
     history_status = "尚未取得歷史資料"
     try:
         history_rows, coverage = await league_history(comp['id'], team_by_id)
-        history_status = f"來源：{coverage['source']}；資料批次成功 {coverage['success']}/{coverage['total']}；失敗 {len(coverage['failed'])}；完賽 {len(history_rows)} 場"
+        primary_note = ""
+        if comp["id"] in CSV_CODES:
+            samples = [sum(t in (r[1], r[2]) for r in history_rows) for t in (home, away)]
+            if not history_rows or coverage["skipped"] or min(samples) < 5 or str(CURRENT_SEASON) in coverage["failed"]:
+                primary_note = f"CSV：{len(history_rows)} 場，樣本 {samples}，失敗 {len(coverage['failed'])} 批；"
+                fallback_rows, fallback_coverage = await league_history(comp["id"], team_by_id, schedules_only=True)
+                fallback_samples = [sum(t in (r[1], r[2]) for r in fallback_rows) for t in (home, away)]
+                if fallback_rows and not fallback_coverage["failed"] and not fallback_coverage["skipped"] and min(fallback_samples) >= 5:
+                    history_rows, coverage = fallback_rows, fallback_coverage
+                else:
+                    primary_note += f"ESPN 備援：{len(fallback_rows)} 場，樣本 {fallback_samples}，失敗 {len(fallback_coverage['failed'])} 批；"
+        history_status = primary_note + f"來源：{coverage['source']}；資料批次成功 {coverage['success']}/{coverage['total']}；失敗 {len(coverage['failed'])}；完賽 {len(history_rows)} 場"
         if coverage["failed"]:
             history_status += "；歷史範圍不完整，僅代表已取得資料"
         if coverage["skipped"]:
             history_status += f"；無法解析 {coverage['skipped']} 場，暫停 Elo 與回測"
-        elif coverage["failed"] and comp["id"] not in CSV_CODES:
-            history_status += "；歐冠賽程缺漏，暫不計算 Elo"
+        elif coverage["failed"] and coverage["source"].startswith("ESPN"):
+            history_status += "；球隊賽程缺漏，暫不計算 Elo"
         elif history_rows:
             candidate = elo_analysis(history_rows, home, away)
             if min(candidate["samples"]) >= 5:
